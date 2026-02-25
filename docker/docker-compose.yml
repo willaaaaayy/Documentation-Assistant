@@ -1,0 +1,115 @@
+# Docker Compose for Documentation Assistant
+# Run with: docker-compose up -d
+
+version: '3.8'
+
+services:
+  # Main API service
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: runtime
+    container_name: doc-assistant-api
+    ports:
+      - "8000:8000"
+    environment:
+      - API_HOST=0.0.0.0
+      - API_PORT=8000
+      - LLM_DEVICE=cpu
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - ../data:/app/data
+      - ../models_cache:/app/models_cache
+      - ../logs:/app/logs
+      - ../mlruns:/app/mlruns
+    command: python main.py api
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    networks:
+      - doc-assistant-net
+    restart: unless-stopped
+
+  # Gradio UI service
+  ui:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: runtime
+    container_name: doc-assistant-ui
+    ports:
+      - "7860:7860"
+    environment:
+      - LLM_DEVICE=cpu
+    volumes:
+      - ../data:/app/data
+      - ../models_cache:/app/models_cache
+      - ../logs:/app/logs
+    command: python main.py ui
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - doc-assistant-net
+    restart: unless-stopped
+
+  # MLflow tracking server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.8.0
+    container_name: doc-assistant-mlflow
+    ports:
+      - "5000:5000"
+    environment:
+      - MLFLOW_BACKEND_STORE_URI=sqlite:///mlflow.db
+      - MLFLOW_ARTIFACT_ROOT=/mlflow/artifacts
+    volumes:
+      - mlflow-data:/mlflow
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:///mlflow/mlflow.db
+      --default-artifact-root /mlflow/artifacts
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - doc-assistant-net
+    restart: unless-stopped
+
+  # Index builder (one-time job)
+  index-builder:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: runtime
+    container_name: doc-assistant-index-builder
+    environment:
+      - LLM_DEVICE=cpu
+    volumes:
+      - ../data:/app/data
+      - ../models_cache:/app/models_cache
+      - ../logs:/app/logs
+    command: python main.py build-index --max-pages 50
+    profiles:
+      - build
+    networks:
+      - doc-assistant-net
+
+networks:
+  doc-assistant-net:
+    driver: bridge
+
+volumes:
+  mlflow-data:
+    driver: local

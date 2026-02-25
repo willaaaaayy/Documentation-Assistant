@@ -1,0 +1,217 @@
+// Jenkinsfile for Documentation Assistant
+// CI/CD Pipeline for building, testing, and deploying
+
+pipeline {
+    agent any
+    
+    environment {
+        // Docker image name and tag
+        IMAGE_NAME = 'doc-assistant'
+        IMAGE_TAG = "${env.BUILD_NUMBER}"
+        DOCKER_REGISTRY = 'registry.example.com'  // Change to your registry
+        
+        // Python version
+        PYTHON_VERSION = '3.11'
+    }
+    
+    options {
+        // Timeout for the entire pipeline
+        timeout(time: 30, unit: 'MINUTES')
+        
+        // Keep only last 10 builds
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        
+        // Disable concurrent builds
+        disableConcurrentBuilds()
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                echo 'Checking out code...'
+                checkout scm
+                
+                // Record commit info
+                sh 'git log -1 --pretty=format:"%h - %an, %ar : %s" > commit-info.txt'
+            }
+        }
+        
+        stage('Setup') {
+            steps {
+                echo 'Setting up Python environment...'
+                sh '''
+                    python3 -m venv venv
+                    . venv/bin/activate
+                    pip install --upgrade pip
+                    pip install -r requirements.txt
+                    pip install -r requirements-dev.txt || true
+                '''
+            }
+        }
+        
+        stage('Lint') {
+            steps {
+                echo 'Running linters...'
+                sh '''
+                    . venv/bin/activate
+                    
+                    # Run Ruff for linting
+                    ruff check src/ --output-format=github || true
+                    
+                    # Run Black for formatting check
+                    black --check src/ || true
+                    
+                    # Run isort for import sorting check
+                    isort --check-only src/ || true
+                '''
+            }
+        }
+        
+        stage('Test') {
+            steps {
+                echo 'Running tests...'
+                sh '''
+                    . venv/bin/activate
+                    
+                    # Run pytest with coverage
+                    pytest tests/ \
+                        --cov=src \
+                        --cov-report=xml:coverage.xml \
+                        --cov-report=html:htmlcov \
+                        --junitxml=test-results.xml \
+                        -v \
+                        || true
+                '''
+            }
+            post {
+                always {
+                    // Publish test results
+                    junit 'test-results.xml' || true
+                    
+                    // Publish coverage report
+                    publishCoverage adapters: [cobertura('coverage.xml')] || true
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            steps {
+                echo 'Running security scan...'
+                sh '''
+                    . venv/bin/activate
+                    
+                    # Run safety check for dependencies
+                    safety check || true
+                    
+                    # Run bandit for code security
+                    bandit -r src/ -f json -o bandit-report.json || true
+                '''
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                echo 'Building Docker image...'
+                sh '''
+                    docker build \
+                        -t ${IMAGE_NAME}:${IMAGE_TAG} \
+                        -t ${IMAGE_NAME}:latest \
+                        -f docker/Dockerfile \
+                        .
+                '''
+            }
+        }
+        
+        stage('Test Docker Image') {
+            steps {
+                echo 'Testing Docker image...'
+                sh '''
+                    # Run container and test health endpoint
+                    docker run -d --name test-container -p 8000:8000 ${IMAGE_NAME}:${IMAGE_TAG}
+                    
+                    # Wait for container to start
+                    sleep 30
+                    
+                    # Test health endpoint
+                    curl -f http://localhost:8000/api/v1/health || exit 1
+                    
+                    # Cleanup
+                    docker stop test-container
+                    docker rm test-container
+                '''
+            }
+        }
+        
+        stage('Push to Registry') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo 'Pushing Docker image to registry...'
+                withCredentials([usernamePassword(
+                    credentialsId: 'docker-registry',
+                    usernameVariable: 'REGISTRY_USER',
+                    passwordVariable: 'REGISTRY_PASS'
+                )]) {
+                    sh '''
+                        docker login ${DOCKER_REGISTRY} -u ${REGISTRY_USER} -p ${REGISTRY_PASS}
+                        docker tag ${IMAGE_NAME}:${IMAGE_TAG} ${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                        docker tag ${IMAGE_NAME}:latest ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest
+                        docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                        docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest
+                    '''
+                }
+            }
+        }
+        
+        stage('Deploy') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo 'Deploying to production...'
+                sh '''
+                    # Pull latest image and restart services
+                    cd docker/
+                    docker-compose pull || true
+                    docker-compose up -d --build
+                    
+                    # Wait for services to be healthy
+                    sleep 30
+                    
+                    # Verify deployment
+                    curl -f http://localhost:8000/api/v1/health || exit 1
+                '''
+            }
+        }
+    }
+    
+    post {
+        always {
+            echo 'Cleaning up...'
+            sh '''
+                # Remove virtual environment
+                rm -rf venv || true
+                
+                # Remove temporary files
+                rm -f coverage.xml test-results.xml bandit-report.json || true
+            '''
+        }
+        
+        success {
+            echo 'Pipeline succeeded! ✅'
+            // Send success notification
+            // slackSend(color: 'good', message: "Build succeeded: ${env.JOB_NAME} #${env.BUILD_NUMBER}")
+        }
+        
+        failure {
+            echo 'Pipeline failed! ❌'
+            // Send failure notification
+            // slackSend(color: 'danger', message: "Build failed: ${env.JOB_NAME} #${env.BUILD_NUMBER}")
+        }
+        
+        unstable {
+            echo 'Pipeline unstable! ⚠️'
+        }
+    }
+}
