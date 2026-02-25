@@ -62,7 +62,12 @@ services:
 
   # MLflow tracking server
   mlflow:
-    image: ghcr.io/mlflow/mlflow:v2.8.0
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+      args:
+        VERSION: 2.18.0
+    image: mlflow-server:2.18.0
     container_name: doc-assistant-mlflow
     ports:
       - "5000:5000"
